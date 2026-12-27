@@ -77,7 +77,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.0.0'
+    version: '2.1.0'
   });
 });
 
@@ -493,6 +493,23 @@ app.post('/api/events', auth, async (req, res) => {
   }
 });
 
+// DELETE eliminar evento
+app.delete('/api/events/:id', auth, parentsOnly, async (req, res) => {
+  try {
+    const [result] = await pool.query(
+      'DELETE FROM events WHERE id = ? AND family_id = ?',
+      [req.params.id, req.user.familyId]
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: 'No se encontró. Recarga la página.' });
+    }
+    res.json({ success: true, message: 'Evento eliminado' });
+  } catch (error) {
+    console.error('Delete events error:', error);
+    res.status(400).json({ error: error.message });
+  }
+});
+
 // ============ GASTOS ============
 
 app.get('/api/expenses', auth, async (req, res) => {
@@ -544,6 +561,23 @@ app.post('/api/expenses', auth, async (req, res) => {
       conn.release();
     }
   } catch (error) {
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// DELETE eliminar gasto
+app.delete('/api/expenses/:id', auth, parentsOnly, async (req, res) => {
+  try {
+    const [result] = await pool.query(
+      'DELETE FROM expenses WHERE id = ? AND family_id = ?',
+      [req.params.id, req.user.familyId]
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ error: 'No se encontró. Recarga la página.' });
+    }
+    res.json({ success: true, message: 'Gasto eliminado' });
+  } catch (error) {
+    console.error('Delete expenses error:', error);
     res.status(400).json({ error: error.message });
   }
 });
