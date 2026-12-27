@@ -18,8 +18,21 @@ app.use(cors({
 
 app.use(express.json());
 
-// Clave secreta para JWT
-const SECRET_KEY = 'tu_clave_super_secreta_familyhub_2024';
+// Clave secreta para JWT: se define como variable de entorno, nunca en el código
+const SECRET_KEY = process.env.JWT_SECRET;
+if (!SECRET_KEY) {
+  console.error('❌ Falta la variable de entorno JWT_SECRET. El servidor no puede iniciar.');
+  process.exit(1);
+}
+
+// Fecha de hoy en Chile (AAAA-MM-DD)
+const todayInChile = () =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date());
 
 // Pool de conexiones a MySQL
 const pool = mysql.createPool({
@@ -179,7 +192,7 @@ const verifyToken = (req, res, next) => {
 app.get('/api/tasks/today', verifyToken, async (req, res) => {
   try {
     const { familyId } = req.user;
-    const today = new Date().toISOString().split('T')[0];
+    const today = todayInChile();
     
     const conn = await pool.getConnection();
     try {
@@ -249,7 +262,7 @@ app.put('/api/tasks/:taskId/state', verifyToken, async (req, res) => {
   try {
     const { taskId } = req.params;
     const { status } = req.body;
-    const today = new Date().toISOString().split('T')[0];
+    const today = todayInChile();
     
     if (!['pending', 'in_progress', 'completed'].includes(status)) {
       return res.status(400).json({ error: 'Estado inválido' });
@@ -328,9 +341,9 @@ app.get('/api/events', verifyToken, async (req, res) => {
     try {
       const [events] = await conn.query(`
         SELECT * FROM events 
-        WHERE family_id = ? AND event_date >= CURDATE()
+        WHERE family_id = ? AND event_date >= ?
         ORDER BY event_date
-      `, [familyId]);
+      `, [familyId, todayInChile()]);
       
       res.json(events);
     } finally {
@@ -405,7 +418,7 @@ app.post('/api/expenses', verifyToken, async (req, res) => {
     
     const conn = await pool.getConnection();
     try {
-      const expenseDate = new Date().toISOString().split('T')[0];
+      const expenseDate = todayInChile();
       
       await conn.query(`
         INSERT INTO expenses (family_id, description, amount, category, paid_by, expense_date, created_by)
