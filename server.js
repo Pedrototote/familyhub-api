@@ -60,16 +60,25 @@ const pointsFor = (difficulty) => {
 
 const toMember = (value) => String(value || '').trim().toLowerCase();
 
-// Tabla que une cada cuenta con una persona de la familia.
-// Solo agrega una tabla nueva: no modifica las existentes.
-const initDatabase = () => pool.query(`
-  CREATE TABLE IF NOT EXISTS member_accounts (
-    user_id BIGINT NOT NULL PRIMARY KEY,
-    family_id BIGINT NOT NULL,
-    member_key VARCHAR(20) NOT NULL,
-    UNIQUE KEY one_account_per_member (family_id, member_key)
-  )
-`);
+// Solo agrega tablas nuevas: no modifica las existentes.
+const initDatabase = async () => {
+  // Une cada cuenta con una persona de la familia
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS member_accounts (
+      user_id BIGINT NOT NULL PRIMARY KEY,
+      family_id BIGINT NOT NULL,
+      member_key VARCHAR(20) NOT NULL,
+      UNIQUE KEY one_account_per_member (family_id, member_key)
+    )
+  `);
+  // Guarda para cuándo es una tarea de una sola vez
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS task_due_dates (
+      task_id BIGINT NOT NULL PRIMARY KEY,
+      due_date DATE NOT NULL
+    )
+  `);
+};
 
 // ============ RUTAS DE PRUEBA ============
 
@@ -77,7 +86,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.1.0'
+    version: '2.2.0'
   });
 });
 
@@ -305,7 +314,42 @@ app.put('/api/family/members/:member', auth, parentsOnly, async (req, res) => {
 // Una tarea única conserva su último estado, para no volver a pendiente ni sumar dos veces.
 const isRecurring = (task) => ['daily', 'weekly'].includes(task.recurrence);
 
-// GET tareas de hoy
+// Las fechas se manejan como texto AAAA-MM-DD, para que no se corran de día
+const addDays = (date, days) => {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+
+const isValidDate = (value) =>
+  /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+  !isNaN(new Date(`${value}T00:00:00Z`)) &&
+  addDays(value, 0) === value;
+
+// Días de la semana en que toca la tarea: 0 = domingo ... 6 = sábado
+const weekDaysOf = (task) => {
+  let days = task.custom_days;
+  if (typeof days === 'string') {
+    try { days = JSON.parse(days); } catch { days = []; }
+  }
+  return Array.isArray(days) ? days : [];
+};
+
+// Una tarea semanal sin días elegidos toca todos los días
+const isScheduledOn = (task, date) => {
+  if (task.recurrence !== 'weekly') return true;
+  const days = weekDaysOf(task);
+  return days.length === 0 || days.includes(new Date(`${date}T00:00:00Z`).getUTCDay());
+};
+
+const nextDateOf = (task, today) => {
+  if (!isRecurring(task)) return task.due_date || today;
+  let date = today;
+  while (!isScheduledOn(task, date)) date = addDays(date, 1);
+  return date;
+};
+
+// GET tareas de hoy y próximas (is_today las distingue)
 app.get('/api/tasks/today', auth, async (req, res) => {
   try {
     const { familyId } = req.user;
@@ -316,8 +360,10 @@ app.get('/api/tasks/today', auth, async (req, res) => {
              COALESCE(ts.status, 'pending') AS status,
              ts.started_at,
              ts.completed_at,
-             DATE_FORMAT(ts.date, '%Y-%m-%d') AS state_date
+             DATE_FORMAT(ts.date, '%Y-%m-%d') AS state_date,
+             DATE_FORMAT(dd.due_date, '%Y-%m-%d') AS due_date
       FROM tasks t
+      LEFT JOIN task_due_dates dd ON dd.task_id = t.id
       LEFT JOIN task_states ts ON ts.task_id = t.id
         AND ts.date = IF(t.recurrence IN ('daily', 'weekly'), ?,
                          (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
@@ -326,9 +372,21 @@ app.get('/api/tasks/today', auth, async (req, res) => {
     `, [today, familyId]);
 
     // Las tareas únicas completadas se ven solo el día en que se completaron
-    res.json(tasks.filter(t =>
-      isRecurring(t) || t.status !== 'completed' || t.state_date >= today
-    ));
+    res.json(
+      tasks
+        .filter(t => isRecurring(t) || t.status !== 'completed' || t.state_date >= today)
+        .map(t => {
+          const nextDate = nextDateOf(t, today);
+          const doneEarly = !isRecurring(t) && t.status === 'completed';
+          return {
+            ...t,
+            custom_days: weekDaysOf(t),
+            next_date: nextDate,
+            is_today: nextDate <= today || doneEarly,
+            is_overdue: nextDate < today && t.status !== 'completed'
+          };
+        })
+    );
   } catch (error) {
     console.error('Get tasks error:', error);
     res.status(400).json({ error: error.message });
@@ -337,33 +395,65 @@ app.get('/api/tasks/today', auth, async (req, res) => {
 
 // POST crear tarea
 app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
+  let conn;
   try {
     const { familyId } = req.user;
-    const { title, recurrence, customDays, difficulty, estimated_time, description } = req.body;
+    const { title, difficulty, estimated_time, description } = req.body;
+    const recurrence = req.body.recurrence || 'once';
+    const dueDate = recurrence === 'once' ? (req.body.dueDate || null) : null;
+    const customDays = recurrence === 'weekly' && Array.isArray(req.body.customDays)
+      ? [...new Set(req.body.customDays)].sort()
+      : [];
     const assigned_to = toMember(req.body.assigned_to);
     
     if (!title || !MEMBERS.includes(assigned_to)) {
       return res.status(400).json({ error: 'Título y usuario asignado requeridos' });
     }
+    if (!['once', 'daily', 'weekly'].includes(recurrence)) {
+      return res.status(400).json({ error: 'Repetición inválida' });
+    }
+    if (recurrence === 'weekly' &&
+        (customDays.length === 0 || customDays.some(d => !Number.isInteger(d) || d < 0 || d > 6))) {
+      return res.status(400).json({ error: 'Elige al menos un día de la semana' });
+    }
+    if (dueDate && !isValidDate(dueDate)) {
+      return res.status(400).json({ error: 'Fecha inválida' });
+    }
+    if (dueDate && dueDate < todayInChile()) {
+      return res.status(400).json({ error: 'La fecha no puede ser anterior a hoy' });
+    }
     
-    const [result] = await pool.query(`
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    const [result] = await conn.query(`
       INSERT INTO tasks (family_id, title, assigned_to, recurrence, custom_days, difficulty, estimated_time, description)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       familyId, 
       title, 
       assigned_to, 
-      recurrence || 'once', 
-      JSON.stringify(customDays || []), 
+      recurrence, 
+      JSON.stringify(customDays), 
       difficulty || 'fácil', 
       estimated_time || 10, 
       description || ''
     ]);
     
+    if (dueDate) {
+      await conn.query(
+        'INSERT INTO task_due_dates (task_id, due_date) VALUES (?, ?)',
+        [result.insertId, dueDate]
+      );
+    }
+    await conn.commit();
+    
     res.json({ success: true, taskId: result.insertId, message: 'Tarea creada' });
   } catch (error) {
+    if (conn) await conn.rollback().catch(() => {});
     console.error('Create task error:', error);
     res.status(400).json({ error: error.message });
+  } finally {
+    if (conn) conn.release();
   }
 });
 
@@ -382,7 +472,7 @@ app.put('/api/tasks/:taskId/state', auth, async (req, res) => {
     try {
       // Verificar que la tarea pertenece a la familia y está asignada a esta persona
       const [taskCheck] = await conn.query(
-        'SELECT family_id, assigned_to FROM tasks WHERE id = ?',
+        'SELECT family_id, assigned_to, recurrence, custom_days FROM tasks WHERE id = ?',
         [taskId]
       );
       
@@ -392,6 +482,10 @@ app.put('/api/tasks/:taskId/state', auth, async (req, res) => {
       
       if (toMember(taskCheck[0].assigned_to) !== req.member) {
         return res.status(403).json({ error: 'Solo la persona asignada puede cambiar esta tarea' });
+      }
+      
+      if (!isScheduledOn(taskCheck[0], today)) {
+        return res.status(400).json({ error: 'Esta tarea no toca hoy' });
       }
       
       // Insertar o actualizar estado
@@ -434,6 +528,7 @@ app.delete('/api/tasks/:taskId', auth, parentsOnly, async (req, res) => {
       }
       
       await conn.query('DELETE FROM tasks WHERE id = ?', [taskId]);
+      await conn.query('DELETE FROM task_due_dates WHERE task_id = ?', [taskId]);
       
       res.json({ success: true, message: 'Tarea eliminada' });
     } finally {
