@@ -210,7 +210,7 @@ app.post('/api/tasks', verifyToken, async (req, res) => {
     const { familyId } = req.user;
     const { title, assigned_to, recurrence, customDays, difficulty, estimated_time, description } = req.body;
     
-    if (!title || !assignedTo) {
+    if (!title || !assigned_to) {
       return res.status(400).json({ error: 'Título y usuario asignado requeridos' });
     }
     
