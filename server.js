@@ -45,13 +45,39 @@ const pool = mysql.createPool({
   queueLimit: 0
 });
 
+// ============ MIEMBROS DE LA FAMILIA ============
+
+const MEMBERS = ['papa', 'mama', 'victoria', 'barbara'];
+const PARENTS = ['papa', 'mama'];
+
+// Puntos por dificultad de la tarea
+const pointsFor = (difficulty) => {
+  const d = String(difficulty || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  if (d === 'dificil') return 30;
+  if (d === 'media') return 20;
+  return 10;
+};
+
+const toMember = (value) => String(value || '').trim().toLowerCase();
+
+// Tabla que une cada cuenta con una persona de la familia.
+// Solo agrega una tabla nueva: no modifica las existentes.
+const initDatabase = () => pool.query(`
+  CREATE TABLE IF NOT EXISTS member_accounts (
+    user_id BIGINT NOT NULL PRIMARY KEY,
+    family_id BIGINT NOT NULL,
+    member_key VARCHAR(20) NOT NULL,
+    UNIQUE KEY one_account_per_member (family_id, member_key)
+  )
+`);
+
 // ============ RUTAS DE PRUEBA ============
 
 app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '1.0.0'
+    version: '2.0.0'
   });
 });
 
@@ -61,68 +87,16 @@ app.get('/health', (req, res) => {
 
 // ============ AUTENTICACIÓN ============
 
-// Signup - Crear cuenta
-app.post('/api/auth/signup', async (req, res) => {
-  try {
-    const { email, password, role, familyName } = req.body;
-    
-    if (!email || !password || !role) {
-      return res.status(400).json({ error: 'Faltan campos requeridos' });
-    }
-    
-    // Hash password
-    const hashedPassword = await bcrypt.hash(password, 10);
-    
-    const conn = await pool.getConnection();
-    
-    try {
-      // Crear familia
-      const [familyResult] = await conn.query(
-        'INSERT INTO families (name) VALUES (?)',
-        [familyName || 'Mi Familia']
-      );
-      const familyId = familyResult.insertId;
-      
-      // Crear usuario
-      const [userResult] = await conn.query(
-        'INSERT INTO users (email, password_hash, role, family_id) VALUES (?, ?, ?, ?)',
-        [email, hashedPassword, role, familyId]
-      );
-      const userId = userResult.insertId;
-      
-      // Crear perfil de puntos
-      await conn.query(
-        'INSERT INTO user_points (family_id, user_role, total_points) VALUES (?, ?, ?)',
-        [familyId, role, 0]
-      );
-      
-      // JWT token
-      const token = jwt.sign(
-        { userId, email, role, familyId },
-        SECRET_KEY,
-        { expiresIn: '30d' }
-      );
-      
-      res.json({ 
-        success: true, 
-        token, 
-        userId, 
-        familyId,
-        message: 'Cuenta creada exitosamente'
-      });
-    } finally {
-      conn.release();
-    }
-  } catch (error) {
-    console.error('Signup error:', error);
-    res.status(400).json({ error: error.message });
-  }
+// Registro público cerrado: las cuentas las crean los padres en la pestaña Familia
+app.post('/api/auth/signup', (req, res) => {
+  res.status(403).json({ error: 'El registro está cerrado. Pide tu cuenta a Papá o Mamá.' });
 });
 
 // Login - Iniciar sesión
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { password } = req.body;
+    const email = String(req.body.email || '').trim();
     
     if (!email || !password) {
       return res.status(400).json({ error: 'Email y contraseña requeridos' });
@@ -186,31 +160,175 @@ const verifyToken = (req, res, next) => {
   }
 };
 
+// Averigua qué persona de la familia es la cuenta que hace la solicitud
+const loadMember = async (req, res, next) => {
+  try {
+    const { userId, familyId } = req.user;
+    const findMember = async () => {
+      const [rows] = await pool.query(
+        'SELECT member_key FROM member_accounts WHERE user_id = ? AND family_id = ?',
+        [userId, familyId]
+      );
+      return rows[0]?.member_key;
+    };
+
+    let member = await findMember();
+    if (!member) {
+      // La cuenta original de la familia (anterior a las cuentas personales) es Papá
+      const [linked] = await pool.query(
+        'SELECT COUNT(*) AS total FROM member_accounts WHERE family_id = ?',
+        [familyId]
+      );
+      if (Number(linked[0].total) === 0) {
+        await pool.query(
+          'INSERT IGNORE INTO member_accounts (user_id, family_id, member_key) VALUES (?, ?, ?)',
+          [userId, familyId, 'papa']
+        );
+        member = await findMember();
+      }
+    }
+    if (!member) {
+      return res.status(403).json({ error: 'Esta cuenta no está asociada a nadie de la familia' });
+    }
+
+    req.member = member;
+    req.isParent = PARENTS.includes(member);
+    next();
+  } catch (error) {
+    console.error('Load member error:', error);
+    res.status(500).json({ error: 'No se pudo verificar la cuenta' });
+  }
+};
+
+const parentsOnly = (req, res, next) => {
+  if (!req.isParent) {
+    return res.status(403).json({ error: 'Solo Papá o Mamá pueden hacer esto' });
+  }
+  next();
+};
+
+const auth = [verifyToken, loadMember];
+
+// ============ FAMILIA ============
+
+// GET quién soy
+app.get('/api/me', auth, (req, res) => {
+  res.json({ member: req.member, isParent: req.isParent, email: req.user.email });
+});
+
+// GET cuentas de la familia
+app.get('/api/family/members', auth, parentsOnly, async (req, res) => {
+  try {
+    const [rows] = await pool.query(`
+      SELECT m.member_key AS member, u.email
+      FROM member_accounts m
+      JOIN users u ON u.id = m.user_id
+      WHERE m.family_id = ?
+    `, [req.user.familyId]);
+    res.json(rows);
+  } catch (error) {
+    console.error('Get members error:', error);
+    res.status(400).json({ error: error.message });
+  }
+});
+
+// PUT crear la cuenta de una persona, o cambiar su correo y contraseña
+app.put('/api/family/members/:member', auth, parentsOnly, async (req, res) => {
+  const { familyId } = req.user;
+  const member = toMember(req.params.member);
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+
+  if (!MEMBERS.includes(member)) {
+    return res.status(400).json({ error: 'Persona inválida' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Escribe un correo válido' });
+  }
+  if (password.length < 8) {
+    return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
+  }
+
+  let conn;
+  try {
+    const hashedPassword = await bcrypt.hash(password, 10);
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+
+    const [current] = await conn.query(
+      'SELECT user_id FROM member_accounts WHERE family_id = ? AND member_key = ?',
+      [familyId, member]
+    );
+    const existingId = current[0]?.user_id;
+
+    if (existingId && PARENTS.includes(member) && member !== req.member) {
+      await conn.rollback();
+      return res.status(403).json({ error: 'Cada padre cambia solo su propia cuenta' });
+    }
+
+    const [sameEmail] = await conn.query('SELECT id FROM users WHERE email = ?', [email]);
+    if (sameEmail.some(u => String(u.id) !== String(existingId))) {
+      await conn.rollback();
+      return res.status(400).json({ error: 'Ese correo ya tiene una cuenta. Usa otro.' });
+    }
+
+    if (existingId) {
+      await conn.query(
+        'UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND family_id = ?',
+        [email, hashedPassword, existingId, familyId]
+      );
+    } else {
+      const [created] = await conn.query(
+        'INSERT INTO users (email, password_hash, role, family_id) VALUES (?, ?, ?, ?)',
+        [email, hashedPassword, PARENTS.includes(member) ? 'padre' : 'miembro', familyId]
+      );
+      await conn.query(
+        'INSERT INTO member_accounts (user_id, family_id, member_key) VALUES (?, ?, ?)',
+        [created.insertId, familyId, member]
+      );
+    }
+
+    await conn.commit();
+    res.json({ success: true, member, email });
+  } catch (error) {
+    if (conn) await conn.rollback().catch(() => {});
+    console.error('Save member error:', error);
+    res.status(400).json({ error: error.message });
+  } finally {
+    if (conn) conn.release();
+  }
+});
+
 // ============ TAREAS ============
 
+// Una tarea diaria o semanal tiene un estado por día.
+// Una tarea única conserva su último estado, para no volver a pendiente ni sumar dos veces.
+const isRecurring = (task) => ['daily', 'weekly'].includes(task.recurrence);
+
 // GET tareas de hoy
-app.get('/api/tasks/today', verifyToken, async (req, res) => {
+app.get('/api/tasks/today', auth, async (req, res) => {
   try {
     const { familyId } = req.user;
     const today = todayInChile();
-    
-    const conn = await pool.getConnection();
-    try {
-      const [tasks] = await conn.query(`
-        SELECT t.*, 
-               COALESCE(ts.status, 'pending') as status, 
-               ts.started_at, 
-               ts.completed_at
-        FROM tasks t
-        LEFT JOIN task_states ts ON t.id = ts.task_id AND ts.date = ?
-        WHERE t.family_id = ?
-        ORDER BY t.assigned_to, t.title
-      `, [today, familyId]);
-      
-      res.json(tasks);
-    } finally {
-      conn.release();
-    }
+
+    const [tasks] = await pool.query(`
+      SELECT t.*,
+             COALESCE(ts.status, 'pending') AS status,
+             ts.started_at,
+             ts.completed_at,
+             DATE_FORMAT(ts.date, '%Y-%m-%d') AS state_date
+      FROM tasks t
+      LEFT JOIN task_states ts ON ts.task_id = t.id
+        AND ts.date = IF(t.recurrence IN ('daily', 'weekly'), ?,
+                         (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
+      WHERE t.family_id = ?
+      ORDER BY t.assigned_to, t.title
+    `, [today, familyId]);
+
+    // Las tareas únicas completadas se ven solo el día en que se completaron
+    res.json(tasks.filter(t =>
+      isRecurring(t) || t.status !== 'completed' || t.state_date >= today
+    ));
   } catch (error) {
     console.error('Get tasks error:', error);
     res.status(400).json({ error: error.message });
@@ -218,39 +336,31 @@ app.get('/api/tasks/today', verifyToken, async (req, res) => {
 });
 
 // POST crear tarea
-app.post('/api/tasks', verifyToken, async (req, res) => {
+app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
   try {
     const { familyId } = req.user;
-    const { title, assigned_to, recurrence, customDays, difficulty, estimated_time, description } = req.body;
+    const { title, recurrence, customDays, difficulty, estimated_time, description } = req.body;
+    const assigned_to = toMember(req.body.assigned_to);
     
-    if (!title || !assigned_to) {
+    if (!title || !MEMBERS.includes(assigned_to)) {
       return res.status(400).json({ error: 'Título y usuario asignado requeridos' });
     }
     
-    const conn = await pool.getConnection();
-    try {
-      const [result] = await conn.query(`
-        INSERT INTO tasks (family_id, title, assigned_to, recurrence, custom_days, difficulty, estimated_time, description)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `, [
-        familyId, 
-        title, 
-        assigned_to, 
-        recurrence || 'once', 
-        JSON.stringify(customDays || []), 
-        difficulty || 'fácil', 
-        estimated_time || 10, 
-        description || ''
-      ]);
-      
-      res.json({ 
-        success: true, 
-        taskId: result.insertId,
-        message: 'Tarea creada'
-      });
-    } finally {
-      conn.release();
-    }
+    const [result] = await pool.query(`
+      INSERT INTO tasks (family_id, title, assigned_to, recurrence, custom_days, difficulty, estimated_time, description)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `, [
+      familyId, 
+      title, 
+      assigned_to, 
+      recurrence || 'once', 
+      JSON.stringify(customDays || []), 
+      difficulty || 'fácil', 
+      estimated_time || 10, 
+      description || ''
+    ]);
+    
+    res.json({ success: true, taskId: result.insertId, message: 'Tarea creada' });
   } catch (error) {
     console.error('Create task error:', error);
     res.status(400).json({ error: error.message });
@@ -258,7 +368,7 @@ app.post('/api/tasks', verifyToken, async (req, res) => {
 });
 
 // PUT cambiar estado de tarea
-app.put('/api/tasks/:taskId/state', verifyToken, async (req, res) => {
+app.put('/api/tasks/:taskId/state', auth, async (req, res) => {
   try {
     const { taskId } = req.params;
     const { status } = req.body;
@@ -270,14 +380,18 @@ app.put('/api/tasks/:taskId/state', verifyToken, async (req, res) => {
     
     const conn = await pool.getConnection();
     try {
-      // Verificar que la tarea pertenece a la familia del usuario
+      // Verificar que la tarea pertenece a la familia y está asignada a esta persona
       const [taskCheck] = await conn.query(
-        'SELECT family_id FROM tasks WHERE id = ?',
+        'SELECT family_id, assigned_to FROM tasks WHERE id = ?',
         [taskId]
       );
       
       if (taskCheck.length === 0 || taskCheck[0].family_id !== req.user.familyId) {
         return res.status(403).json({ error: 'No tienes permiso' });
+      }
+      
+      if (toMember(taskCheck[0].assigned_to) !== req.member) {
+        return res.status(403).json({ error: 'Solo la persona asignada puede cambiar esta tarea' });
       }
       
       // Insertar o actualizar estado
@@ -303,13 +417,13 @@ app.put('/api/tasks/:taskId/state', verifyToken, async (req, res) => {
 });
 
 // DELETE eliminar tarea
-app.delete('/api/tasks/:taskId', verifyToken, async (req, res) => {
+app.delete('/api/tasks/:taskId', auth, parentsOnly, async (req, res) => {
   try {
     const { taskId } = req.params;
     
     const conn = await pool.getConnection();
     try {
-      // Verificar permisos (solo admin o creador)
+      // Verificar que la tarea pertenece a la familia
       const [taskCheck] = await conn.query(
         'SELECT family_id FROM tasks WHERE id = ?',
         [taskId]
@@ -333,7 +447,7 @@ app.delete('/api/tasks/:taskId', verifyToken, async (req, res) => {
 
 // ============ EVENTOS ============
 
-app.get('/api/events', verifyToken, async (req, res) => {
+app.get('/api/events', auth, async (req, res) => {
   try {
     const { familyId } = req.user;
     
@@ -354,7 +468,7 @@ app.get('/api/events', verifyToken, async (req, res) => {
   }
 });
 
-app.post('/api/events', verifyToken, async (req, res) => {
+app.post('/api/events', auth, async (req, res) => {
   try {
     const { familyId } = req.user;
     const { title, eventDate, eventTime } = req.body;
@@ -381,7 +495,7 @@ app.post('/api/events', verifyToken, async (req, res) => {
 
 // ============ GASTOS ============
 
-app.get('/api/expenses', verifyToken, async (req, res) => {
+app.get('/api/expenses', auth, async (req, res) => {
   try {
     const { familyId } = req.user;
     
@@ -402,7 +516,7 @@ app.get('/api/expenses', verifyToken, async (req, res) => {
   }
 });
 
-app.post('/api/expenses', verifyToken, async (req, res) => {
+app.post('/api/expenses', auth, async (req, res) => {
   try {
     const { familyId } = req.user;
     const { description, amount, category, paidBy } = req.body;
@@ -436,23 +550,31 @@ app.post('/api/expenses', verifyToken, async (req, res) => {
 
 // ============ PUNTOS ============
 
-app.get('/api/points', verifyToken, async (req, res) => {
+// Los puntos se calculan desde las tareas completadas y van a la persona asignada
+app.get('/api/points', auth, async (req, res) => {
   try {
-    const { familyId } = req.user;
-    
-    const conn = await pool.getConnection();
-    try {
-      const [points] = await conn.query(`
-        SELECT * FROM user_points 
-        WHERE family_id = ?
-        ORDER BY total_points DESC
-      `, [familyId]);
-      
-      res.json(points);
-    } finally {
-      conn.release();
+    const [rows] = await pool.query(`
+      SELECT DISTINCT t.id, t.assigned_to, t.difficulty, ts.date
+      FROM tasks t
+      JOIN task_states ts ON ts.task_id = t.id AND ts.status = 'completed'
+      WHERE t.family_id = ?
+        AND (t.recurrence IN ('daily', 'weekly')
+             OR ts.date = (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
+    `, [req.user.familyId]);
+
+    const totals = Object.fromEntries(MEMBERS.map(m => [m, 0]));
+    for (const row of rows) {
+      const member = toMember(row.assigned_to);
+      if (member in totals) totals[member] += pointsFor(row.difficulty);
     }
+
+    res.json(
+      MEMBERS
+        .map(m => ({ user_role: m, total_points: totals[m] }))
+        .sort((a, b) => b.total_points - a.total_points)
+    );
   } catch (error) {
+    console.error('Get points error:', error);
     res.status(400).json({ error: error.message });
   }
 });
@@ -460,8 +582,13 @@ app.get('/api/points', verifyToken, async (req, res) => {
 // ============ SERVIDOR ============
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 FamilyHub API corriendo en puerto ${PORT}`);
-  console.log(`📊 Base de datos: tuusuario_familyhub`);
-  console.log(`✅ Listo para conectar desde FamilyHub.jsx`);
-});
+initDatabase()
+  .then(() => {
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`🚀 FamilyHub API corriendo en puerto ${PORT}`);
+    });
+  })
+  .catch((error) => {
+    console.error('❌ No se pudo preparar la base de datos:', error);
+    process.exit(1);
+  });
