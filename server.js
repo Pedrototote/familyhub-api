@@ -194,6 +194,16 @@ const initDatabase = async () => {
       KEY by_family (family_id)
     ) CHARACTER SET utf8mb4
   `);
+  // Nombres de tareas que escribió cada familia, para sugerirlos la próxima vez.
+  // La comparación ignora tildes y mayúsculas, así no se repiten.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS family_task_names (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      family_id BIGINT NOT NULL,
+      name VARCHAR(80) NOT NULL,
+      UNIQUE KEY one_name_per_family (family_id, name)
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+  `);
   // Puntos ganados con tareas repetidas que después se eliminaron
   await pool.query(`
     CREATE TABLE IF NOT EXISTS saved_points (
@@ -333,7 +343,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.5.0'
+    version: '2.6.0'
   });
 });
 
@@ -819,6 +829,29 @@ app.get('/api/tasks/today', auth, async (req, res) => {
   }
 });
 
+// GET tareas escritas por la familia
+app.get('/api/task-names', auth, parentsOnly, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      'SELECT id, name FROM family_task_names WHERE family_id = ? ORDER BY name LIMIT 500',
+      [req.user.familyId]
+    );
+    res.json(rows);
+  } catch (error) {
+    console.error('Get task names error:', error);
+    res.status(500).json({ error: 'No se pudo cargar la lista' });
+  }
+});
+
+// DELETE sacar una tarea escrita por la familia. Las tareas ya creadas no cambian.
+app.delete('/api/task-names/:id', auth, parentsOnly, inTransaction('Delete task name', async (req, conn) => {
+  await conn.query(
+    'DELETE FROM family_task_names WHERE id = ? AND family_id = ?',
+    [req.params.id, req.user.familyId]
+  );
+  return { success: true };
+}));
+
 // POST crear tarea
 app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
   let conn;
@@ -873,6 +906,13 @@ app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
       );
     }
     await conn.commit();
+
+    // saveName: la app avisa que el nombre no está en su lista. Si falla, la tarea igual queda creada.
+    const ownName = cleanName(title);
+    if (req.body.saveName === true && ownName && ownName.length <= 80) {
+      await conn.query('INSERT IGNORE INTO family_task_names (family_id, name) VALUES (?, ?)', [familyId, ownName])
+        .catch(error => console.error('Save task name error:', error.message));
+    }
 
     // La tarea ya quedó guardada: si falla el aviso, no se pierde.
     // Quien se asigna una tarea a sí mismo no necesita aviso.
