@@ -173,6 +173,36 @@ const initDatabase = async () => {
       family_id BIGINT NULL
     )
   `);
+  // Premios que se canjean por puntos, y los canjes pedidos
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS rewards (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      family_id BIGINT NOT NULL,
+      name VARCHAR(80) NOT NULL,
+      cost INT NOT NULL,
+      KEY by_family (family_id)
+    ) CHARACTER SET utf8mb4
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS reward_requests (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      family_id BIGINT NOT NULL,
+      member_key VARCHAR(20) NOT NULL,
+      reward_name VARCHAR(80) NOT NULL,
+      cost INT NOT NULL,
+      status VARCHAR(10) NOT NULL DEFAULT 'pending',
+      KEY by_family (family_id)
+    ) CHARACTER SET utf8mb4
+  `);
+  // Puntos ganados con tareas repetidas que después se eliminaron
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS saved_points (
+      family_id BIGINT NOT NULL,
+      member_key VARCHAR(20) NOT NULL,
+      points INT NOT NULL DEFAULT 0,
+      PRIMARY KEY (family_id, member_key)
+    )
+  `);
   // assigned_to debe aceptar a cualquier integrante, no solo una lista fija
   const [[column]] = await pool.query(`
     SELECT DATA_TYPE AS type, CHARACTER_MAXIMUM_LENGTH AS size
@@ -262,6 +292,22 @@ const sendPush = async (subscriptions, message) => {
   }));
 };
 
+// Avisa a personas de una familia. Si falla, solo queda registrado.
+const notifyMembers = async (familyId, memberKeys, message) => {
+  if (memberKeys.length === 0) return;
+  try {
+    const [subscriptions] = await pool.query(`
+      SELECT p.endpoint, p.p256dh, p.auth
+      FROM push_subscriptions p
+      JOIN member_accounts m ON m.user_id = p.user_id
+      WHERE m.family_id = ? AND m.member_key IN (?)
+    `, [familyId, memberKeys]);
+    await sendPush(subscriptions, message);
+  } catch (error) {
+    console.error('Notify error:', error.message);
+  }
+};
+
 const DAY_NAMES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 
 // "para hoy", "para el jueves 31 de diciembre", "cada jueves y sábado"
@@ -287,7 +333,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.4.0'
+    version: '2.5.0'
   });
 });
 
@@ -613,6 +659,8 @@ app.delete('/api/family/members/:member', auth, parentsOnly, inTransaction('Dele
       [`eliminado-${accountId}@invalid`, '-', accountId, familyId]
     );
   }
+  await conn.query('DELETE FROM reward_requests WHERE family_id = ? AND member_key = ?', [familyId, key]);
+  await conn.query('DELETE FROM saved_points WHERE family_id = ? AND member_key = ?', [familyId, key]);
   await conn.query('DELETE FROM family_members WHERE family_id = ? AND member_key = ?', [familyId, key]);
   return { success: true };
 }));
@@ -916,34 +964,35 @@ app.put('/api/tasks/:taskId/state', auth, async (req, res) => {
 });
 
 // DELETE eliminar tarea
-app.delete('/api/tasks/:taskId', auth, parentsOnly, async (req, res) => {
-  try {
-    const { taskId } = req.params;
-    
-    const conn = await pool.getConnection();
-    try {
-      // Verificar que la tarea pertenece a la familia
-      const [taskCheck] = await conn.query(
-        'SELECT family_id FROM tasks WHERE id = ?',
-        [taskId]
-      );
-      
-      if (taskCheck.length === 0 || taskCheck[0].family_id !== req.user.familyId) {
-        return res.status(403).json({ error: 'No tienes permiso' });
-      }
-      
-      await conn.query('DELETE FROM tasks WHERE id = ?', [taskId]);
-      await conn.query('DELETE FROM task_due_dates WHERE task_id = ?', [taskId]);
-      
-      res.json({ success: true, message: 'Tarea eliminada' });
-    } finally {
-      conn.release();
+app.delete('/api/tasks/:taskId', auth, parentsOnly, inTransaction('Delete task', async (req, conn) => {
+  const { taskId } = req.params;
+  const { familyId } = req.user;
+  await lockFamily(conn, familyId);
+  const [[task]] = await conn.query(
+    'SELECT assigned_to, difficulty, recurrence FROM tasks WHERE id = ? AND family_id = ?',
+    [taskId, familyId]
+  );
+  if (!task) throw userError('No tienes permiso', 403);
+
+  // Dejar de repetir una tarea no quita los puntos que ya se ganaron con ella
+  if (isRecurring(task)) {
+    const [[done]] = await conn.query(
+      "SELECT COUNT(DISTINCT date) AS total FROM task_states WHERE task_id = ? AND status = 'completed'",
+      [taskId]
+    );
+    const earned = Number(done.total) * pointsFor(task.difficulty);
+    if (earned > 0) {
+      await conn.query(`
+        INSERT INTO saved_points (family_id, member_key, points) VALUES (?, ?, ?)
+        ON DUPLICATE KEY UPDATE points = points + VALUES(points)
+      `, [familyId, toMember(task.assigned_to), earned]);
     }
-  } catch (error) {
-    console.error('Delete task error:', error);
-    res.status(400).json({ error: error.message });
   }
-});
+  await conn.query('DELETE FROM task_states WHERE task_id = ?', [taskId]);
+  await conn.query('DELETE FROM task_due_dates WHERE task_id = ?', [taskId]);
+  await conn.query('DELETE FROM tasks WHERE id = ?', [taskId]);
+  return { success: true, message: 'Tarea eliminada' };
+}));
 
 // ============ EVENTOS ============
 
@@ -1084,28 +1133,44 @@ app.delete('/api/expenses/:id', auth, parentsOnly, async (req, res) => {
 
 // ============ PUNTOS ============
 
-// Los puntos se calculan desde las tareas completadas y van a la persona asignada
+// Puntos de cada integrante: los ganados con sus tareas, y los que le quedan para canjear.
+// Un canje pedido ya descuenta sus puntos; si se rechaza, vuelven.
+const pointsOf = async (familyId, db = pool) => {
+  const [rows] = await db.query(`
+    SELECT DISTINCT t.id, t.assigned_to, t.difficulty, ts.date
+    FROM tasks t
+    JOIN task_states ts ON ts.task_id = t.id AND ts.status = 'completed'
+    WHERE t.family_id = ?
+      AND (t.recurrence IN ('daily', 'weekly')
+           OR ts.date = (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
+  `, [familyId]);
+  const [saved] = await db.query('SELECT member_key, points FROM saved_points WHERE family_id = ?', [familyId]);
+  const [spent] = await db.query(`
+    SELECT member_key, SUM(cost) AS points FROM reward_requests
+    WHERE family_id = ? AND status IN ('pending', 'approved')
+    GROUP BY member_key
+  `, [familyId]);
+
+  const totals = new Map((await listMembers(familyId, db)).map(m => [m.member_key, { earned: 0, spent: 0 }]));
+  for (const row of rows) {
+    const person = totals.get(toMember(row.assigned_to));
+    if (person) person.earned += pointsFor(row.difficulty);
+  }
+  for (const row of saved) if (totals.has(row.member_key)) totals.get(row.member_key).earned += Number(row.points);
+  for (const row of spent) if (totals.has(row.member_key)) totals.get(row.member_key).spent = Number(row.points);
+  return totals;
+};
+
 app.get('/api/points', auth, async (req, res) => {
   try {
-    const [rows] = await pool.query(`
-      SELECT DISTINCT t.id, t.assigned_to, t.difficulty, ts.date
-      FROM tasks t
-      JOIN task_states ts ON ts.task_id = t.id AND ts.status = 'completed'
-      WHERE t.family_id = ?
-        AND (t.recurrence IN ('daily', 'weekly')
-             OR ts.date = (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
-    `, [req.user.familyId]);
-
-    const members = (await listMembers(req.user.familyId)).map(m => m.member_key);
-    const totals = Object.fromEntries(members.map(m => [m, 0]));
-    for (const row of rows) {
-      const member = toMember(row.assigned_to);
-      if (member in totals) totals[member] += pointsFor(row.difficulty);
-    }
-
+    const totals = await pointsOf(req.user.familyId);
     res.json(
-      members
-        .map(m => ({ user_role: m, total_points: totals[m] }))
+      [...totals]
+        .map(([member, { earned, spent }]) => ({
+          user_role: member,
+          total_points: earned,
+          available: Math.max(0, earned - spent)
+        }))
         .sort((a, b) => b.total_points - a.total_points)
     );
   } catch (error) {
@@ -1113,6 +1178,105 @@ app.get('/api/points', auth, async (req, res) => {
     res.status(400).json({ error: error.message });
   }
 });
+
+// ============ PREMIOS ============
+
+const childrenOnly = (req, res, next) => {
+  if (req.isParent) return res.status(403).json({ error: 'Los canjes los piden los hijos' });
+  next();
+};
+
+// GET premios y canjes (cada hijo ve solo los suyos)
+app.get('/api/rewards', auth, async (req, res) => {
+  try {
+    const { familyId } = req.user;
+    const [rewards] = await pool.query(
+      'SELECT id, name, cost FROM rewards WHERE family_id = ? ORDER BY cost, name',
+      [familyId]
+    );
+    const [requests] = await pool.query(`
+      SELECT id, member_key AS member, reward_name AS name, cost, status
+      FROM reward_requests
+      WHERE family_id = ? AND (? OR member_key = ?)
+      ORDER BY status = 'pending' DESC, id DESC
+      LIMIT 50
+    `, [familyId, req.isParent ? 1 : 0, req.member]);
+    res.json({ rewards, requests });
+  } catch (error) {
+    console.error('Get rewards error:', error);
+    res.status(500).json({ error: 'No se pudieron cargar los premios' });
+  }
+});
+
+app.post('/api/rewards', auth, parentsOnly, inTransaction('Add reward', async (req, conn) => {
+  const { familyId } = req.user;
+  const name = cleanName(req.body.name);
+  const cost = Number(req.body.cost);
+  if (!name || name.length > 40) throw userError('Escribe un premio de hasta 40 letras');
+  if (!Number.isInteger(cost) || cost < 1 || cost > 100000) {
+    throw userError('El precio debe ser un número entero de puntos, desde 1');
+  }
+  await lockFamily(conn, familyId);
+  const [existing] = await conn.query('SELECT name FROM rewards WHERE family_id = ?', [familyId]);
+  if (existing.length >= 50) throw userError('Ya tienen 50 premios. Quita alguno antes de agregar otro.');
+  if (existing.some(r => sameName(r.name, name))) throw userError(`Ya existe el premio ${name}`);
+  const [created] = await conn.query(
+    'INSERT INTO rewards (family_id, name, cost) VALUES (?, ?, ?)',
+    [familyId, name, cost]
+  );
+  return { success: true, id: created.insertId };
+}));
+
+// DELETE quitar un premio. Los canjes ya pedidos se conservan.
+app.delete('/api/rewards/:id', auth, parentsOnly, inTransaction('Delete reward', async (req, conn) => {
+  await conn.query('DELETE FROM rewards WHERE id = ? AND family_id = ?', [req.params.id, req.user.familyId]);
+  return { success: true };
+}));
+
+// POST pedir un canje
+app.post('/api/rewards/:id/request', auth, childrenOnly, inTransaction('Request reward', async (req, conn) => {
+  const { familyId } = req.user;
+  // Con la familia bloqueada, dos toques seguidos no gastan los mismos puntos
+  await lockFamily(conn, familyId);
+  const [[reward]] = await conn.query(
+    'SELECT name, cost FROM rewards WHERE id = ? AND family_id = ?',
+    [req.params.id, familyId]
+  );
+  if (!reward) throw userError('Ese premio ya no está disponible', 404);
+  const { earned, spent } = (await pointsOf(familyId, conn)).get(req.member);
+  if (earned - spent < reward.cost) throw userError('Todavía no te alcanzan los puntos');
+  await conn.query(
+    'INSERT INTO reward_requests (family_id, member_key, reward_name, cost) VALUES (?, ?, ?, ?)',
+    [familyId, req.member, reward.name, reward.cost]
+  );
+
+  const parents = (await listMembers(familyId, conn)).filter(m => m.is_parent).map(m => m.member_key);
+  notifyMembers(familyId, parents, {
+    title: `${req.memberName} quiere canjear un premio`,
+    body: `${reward.name}, ${reward.cost} puntos. Entra a Premios para aprobarlo.`
+  });
+  return { success: true };
+}));
+
+// PUT aprobar o rechazar un canje
+app.put('/api/reward-requests/:id', auth, parentsOnly, inTransaction('Resolve reward', async (req, conn) => {
+  const { familyId } = req.user;
+  if (typeof req.body.approve !== 'boolean') throw userError('Indica si apruebas o rechazas el canje');
+  const status = req.body.approve ? 'approved' : 'rejected';
+  const [changed] = await conn.query(
+    "UPDATE reward_requests SET status = ? WHERE id = ? AND family_id = ? AND status = 'pending'",
+    [status, req.params.id, familyId]
+  );
+  if (changed.affectedRows !== 1) throw userError('Este canje ya se resolvió. Recarga la página.');
+  const [[request]] = await conn.query(
+    'SELECT member_key, reward_name, cost FROM reward_requests WHERE id = ?',
+    [req.params.id]
+  );
+  notifyMembers(familyId, [request.member_key], req.body.approve
+    ? { title: '¡Premio aprobado!', body: `Ganaste: ${request.reward_name}` }
+    : { title: 'Canje no aprobado', body: `${request.reward_name}. Recuperaste tus ${request.cost} puntos.` });
+  return { success: true };
+}));
 
 // ============ SERVIDOR ============
 
