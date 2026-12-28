@@ -3,6 +3,8 @@ const mysql = require('mysql2/promise');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const cors = require('cors');
+const crypto = require('crypto');
+const webpush = require('web-push');
 
 const app = express();
 
@@ -78,6 +80,96 @@ const initDatabase = async () => {
       due_date DATE NOT NULL
     )
   `);
+  // Celulares y computadores donde cada persona activó los avisos
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      endpoint_hash CHAR(64) NOT NULL PRIMARY KEY,
+      user_id BIGINT NOT NULL,
+      endpoint TEXT NOT NULL,
+      p256dh VARCHAR(255) NOT NULL,
+      auth VARCHAR(255) NOT NULL,
+      KEY by_user (user_id)
+    )
+  `);
+  // Llaves con que el servidor firma los avisos: se crean una sola vez
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS push_keys (
+      id TINYINT NOT NULL PRIMARY KEY,
+      public_key VARCHAR(255) NOT NULL,
+      private_key VARCHAR(255) NOT NULL
+    )
+  `);
+  const created = webpush.generateVAPIDKeys();
+  await pool.query(
+    'INSERT IGNORE INTO push_keys (id, public_key, private_key) VALUES (1, ?, ?)',
+    [created.publicKey, created.privateKey]
+  );
+  const [[keys]] = await pool.query('SELECT public_key, private_key FROM push_keys WHERE id = 1');
+  pushPublicKey = keys.public_key;
+  webpush.setVapidDetails(APP_URL, keys.public_key, keys.private_key);
+};
+
+// ============ AVISOS AL CELULAR ============
+
+const APP_URL = process.env.APP_URL || 'https://familyhub-frontend-black.vercel.app';
+let pushPublicKey = null;
+
+// Solo se envían avisos a los servicios oficiales de los navegadores
+const PUSH_HOSTS = [
+  'fcm.googleapis.com',
+  'push.apple.com',
+  'push.services.mozilla.com',
+  'notify.windows.com'
+];
+const isPushEndpoint = (value) => {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.port &&
+      PUSH_HOSTS.some(h => url.hostname === h || url.hostname.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+};
+
+const hashOf = (text) => crypto.createHash('sha256').update(text).digest('hex');
+
+// Envía un aviso a los equipos indicados y olvida los que ya no existen
+const sendPush = async (subscriptions, message) => {
+  await Promise.all(subscriptions.map(async (sub) => {
+    try {
+      await webpush.sendNotification(
+        { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+        JSON.stringify(message),
+        { TTL: 24 * 60 * 60, urgency: 'high', timeout: 10000 }
+      );
+    } catch (error) {
+      if (error.statusCode === 404 || error.statusCode === 410) {
+        await pool.query('DELETE FROM push_subscriptions WHERE endpoint_hash = ?', [hashOf(sub.endpoint)])
+          .catch(e => console.error('Push cleanup error:', e.message));
+      } else {
+        console.error('Push error:', error.statusCode || error.message);
+      }
+    }
+  }));
+};
+
+const DAY_NAMES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+
+// "para hoy", "para el jueves 31 de diciembre", "cada jueves y sábado"
+const describeWhen = (recurrence, customDays, dueDate) => {
+  if (recurrence === 'daily') return 'todos los días';
+  if (recurrence === 'weekly') {
+    const names = [1, 2, 3, 4, 5, 6, 0].filter(d => customDays.includes(d)).map(d => DAY_NAMES[d]);
+    if (names.length === 7) return 'todos los días';
+    return names.length === 1
+      ? `cada ${names[0]}`
+      : `cada ${names.slice(0, -1).join(', ')} y ${names[names.length - 1]}`;
+  }
+  if (!dueDate || dueDate === todayInChile()) return 'para hoy';
+  const text = new Intl.DateTimeFormat('es-CL', {
+    timeZone: 'UTC', weekday: 'long', day: 'numeric', month: 'long'
+  }).format(new Date(`${dueDate}T00:00:00Z`));
+  return `para el ${text.replace(',', '')}`;
 };
 
 // ============ RUTAS DE PRUEBA ============
@@ -86,7 +178,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.2.0'
+    version: '2.3.0'
   });
 });
 
@@ -308,6 +400,59 @@ app.put('/api/family/members/:member', auth, parentsOnly, async (req, res) => {
   }
 });
 
+// ============ ACTIVAR AVISOS ============
+
+app.get('/api/push/key', auth, (req, res) => {
+  res.json({ publicKey: pushPublicKey });
+});
+
+// POST guardar este equipo para la persona que inició sesión
+app.post('/api/push/subscribe', auth, async (req, res) => {
+  try {
+    const { endpoint, keys } = req.body.subscription || {};
+    const p256dh = keys?.p256dh;
+    const authKey = keys?.auth;
+    const isKey = (k) => typeof k === 'string' && /^[\w-]{16,200}=*$/.test(k);
+    if (typeof endpoint !== 'string' || endpoint.length > 2000 || !isPushEndpoint(endpoint) ||
+        !isKey(p256dh) || !isKey(authKey)) {
+      return res.status(400).json({ error: 'Este navegador no permite recibir avisos' });
+    }
+
+    // Si otra persona usaba este equipo, los avisos pasan a quien entró ahora
+    await pool.query(`
+      INSERT INTO push_subscriptions (endpoint_hash, user_id, endpoint, p256dh, auth)
+      VALUES (?, ?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE user_id = VALUES(user_id), p256dh = VALUES(p256dh), auth = VALUES(auth)
+    `, [hashOf(endpoint), req.user.userId, endpoint, p256dh, authKey]);
+
+    res.json({ success: true });
+
+    // Aviso de bienvenida: confirma que llegan a este equipo
+    if (req.body.welcome) {
+      sendPush([{ endpoint, p256dh, auth: authKey }], {
+        title: 'Avisos activados',
+        body: 'Aquí te avisaremos cuando te asignen una tarea.'
+      });
+    }
+  } catch (error) {
+    console.error('Subscribe error:', error);
+    res.status(500).json({ error: 'No se pudieron activar los avisos' });
+  }
+});
+
+app.post('/api/push/unsubscribe', auth, async (req, res) => {
+  try {
+    await pool.query(
+      'DELETE FROM push_subscriptions WHERE endpoint_hash = ? AND user_id = ?',
+      [hashOf(String(req.body.endpoint || '')), req.user.userId]
+    );
+    res.json({ success: true });
+  } catch (error) {
+    console.error('Unsubscribe error:', error);
+    res.status(500).json({ error: 'No se pudieron desactivar los avisos' });
+  }
+});
+
 // ============ TAREAS ============
 
 // Una tarea diaria o semanal tiene un estado por día.
@@ -446,8 +591,34 @@ app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
       );
     }
     await conn.commit();
-    
-    res.json({ success: true, taskId: result.insertId, message: 'Tarea creada' });
+
+    // La tarea ya quedó guardada: si falla el aviso, no se pierde.
+    // Quien se asigna una tarea a sí mismo no necesita aviso.
+    let subscriptions = [];
+    if (assigned_to !== req.member) {
+      try {
+        [subscriptions] = await conn.query(`
+          SELECT p.endpoint, p.p256dh, p.auth
+          FROM push_subscriptions p
+          JOIN member_accounts m ON m.user_id = p.user_id
+          WHERE m.family_id = ? AND m.member_key = ?
+        `, [familyId, assigned_to]);
+      } catch (error) {
+        console.error('Push lookup error:', error.message);
+      }
+    }
+
+    res.json({
+      success: true,
+      taskId: result.insertId,
+      message: 'Tarea creada',
+      hasAlerts: subscriptions.length > 0
+    });
+
+    sendPush(subscriptions, {
+      title: 'Tienes una tarea nueva',
+      body: `${title}, ${describeWhen(recurrence, customDays, dueDate)}`
+    });
   } catch (error) {
     if (conn) await conn.rollback().catch(() => {});
     console.error('Create task error:', error);
