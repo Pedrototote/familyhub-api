@@ -49,8 +49,74 @@ const pool = mysql.createPool({
 
 // ============ MIEMBROS DE LA FAMILIA ============
 
-const MEMBERS = ['papa', 'mama', 'victoria', 'barbara'];
-const PARENTS = ['papa', 'mama'];
+// Cada familia tiene su propia lista de integrantes, en la tabla family_members.
+// is_parent marca a los adultos: crean tareas y administran la familia.
+const MAX_MEMBERS = 12;
+
+const listMembers = async (familyId, db = pool) => {
+  const [rows] = await db.query(
+    'SELECT member_key, name, is_parent FROM family_members WHERE family_id = ? ORDER BY id',
+    [familyId]
+  );
+  return rows;
+};
+
+const newMemberKey = () => `m${crypto.randomBytes(6).toString('hex')}`;
+
+const cleanName = (value) => String(value || '').trim().replace(/\s+/g, ' ');
+const sameName = (a, b) => a.localeCompare(b, 'es', { sensitivity: 'base' }) === 0;
+const isEmail = (value) => value.length <= 190 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+
+// Error que se le puede mostrar a la persona tal como está
+const userError = (message, status = 400) => Object.assign(new Error(message), { status });
+
+const checkName = (name) => {
+  if (!name || name.length > 30) throw userError('Escribe un nombre de hasta 30 letras');
+};
+const checkEmail = async (conn, email, ownId) => {
+  if (!isEmail(email)) throw userError('Escribe un correo válido');
+  const [rows] = await conn.query('SELECT id FROM users WHERE email = ?', [email]);
+  if (rows.some(u => String(u.id) !== String(ownId))) {
+    throw userError('Ese correo ya tiene una cuenta. Usa otro.');
+  }
+};
+const checkPassword = (password) => {
+  if (password.length < 8) throw userError('La contraseña debe tener al menos 8 caracteres');
+};
+
+const createAccount = async (conn, { familyId, member, isParent, email, password }) => {
+  await checkEmail(conn, email);
+  checkPassword(password);
+  const [created] = await conn.query(
+    'INSERT INTO users (email, password_hash, role, family_id) VALUES (?, ?, ?, ?)',
+    [email, await bcrypt.hash(password, 10), isParent ? 'padre' : 'miembro', familyId]
+  );
+  await conn.query(
+    'INSERT INTO member_accounts (user_id, family_id, member_key) VALUES (?, ?, ?)',
+    [created.insertId, familyId, member]
+  );
+  return created.insertId;
+};
+
+// Hace todos los cambios o ninguno, y responde el error si algo falla
+const inTransaction = (label, work) => async (req, res) => {
+  let conn;
+  try {
+    conn = await pool.getConnection();
+    await conn.beginTransaction();
+    const result = await work(req, conn);
+    await conn.commit();
+    res.json(result);
+  } catch (error) {
+    if (conn) await conn.rollback().catch(() => {});
+    if (!error.status) console.error(`${label} error:`, error);
+    res.status(error.status || 500).json({
+      error: error.status ? error.message : 'No se pudo guardar. Intenta de nuevo.'
+    });
+  } finally {
+    if (conn) conn.release();
+  }
+};
 
 // Puntos por dificultad de la tarea
 const pointsFor = (difficulty) => {
@@ -62,7 +128,6 @@ const pointsFor = (difficulty) => {
 
 const toMember = (value) => String(value || '').trim().toLowerCase();
 
-// Solo agrega tablas nuevas: no modifica las existentes.
 const initDatabase = async () => {
   // Une cada cuenta con una persona de la familia
   await pool.query(`
@@ -73,6 +138,50 @@ const initDatabase = async () => {
       UNIQUE KEY one_account_per_member (family_id, member_key)
     )
   `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS family_members (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      family_id BIGINT NOT NULL,
+      member_key VARCHAR(20) NOT NULL,
+      name VARCHAR(60) NOT NULL,
+      is_parent TINYINT NOT NULL DEFAULT 0,
+      UNIQUE KEY one_key_per_family (family_id, member_key)
+    ) CHARACTER SET utf8mb4
+  `);
+  // Las familias anteriores a esta tabla conservan sus cuatro integrantes
+  const [older] = await pool.query(`
+    SELECT DISTINCT family_id FROM member_accounts
+    WHERE family_id NOT IN (SELECT family_id FROM family_members)
+  `);
+  for (const { family_id } of older) {
+    await pool.query(
+      'INSERT IGNORE INTO family_members (family_id, member_key, name, is_parent) VALUES ?',
+      [[
+        [family_id, 'papa', 'Papá', 1],
+        [family_id, 'mama', 'Mamá', 1],
+        [family_id, 'victoria', 'Victoria', 0],
+        [family_id, 'barbara', 'Bárbara', 0]
+      ]]
+    );
+  }
+  // Invitaciones de un solo uso para familias nuevas (se guarda solo la huella del código)
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS family_invites (
+      code_hash CHAR(64) NOT NULL PRIMARY KEY,
+      expires_at DATETIME NOT NULL,
+      used_at DATETIME NULL,
+      family_id BIGINT NULL
+    )
+  `);
+  // assigned_to debe aceptar a cualquier integrante, no solo una lista fija
+  const [[column]] = await pool.query(`
+    SELECT DATA_TYPE AS type, CHARACTER_MAXIMUM_LENGTH AS size
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'tasks' AND COLUMN_NAME = 'assigned_to'
+  `);
+  if (column && (column.type === 'enum' || Number(column.size) < 20)) {
+    await pool.query('ALTER TABLE tasks MODIFY assigned_to VARCHAR(50) NOT NULL');
+  }
   // Guarda para cuándo es una tarea de una sola vez
   await pool.query(`
     CREATE TABLE IF NOT EXISTS task_due_dates (
@@ -178,7 +287,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.3.0'
+    version: '2.4.0'
   });
 });
 
@@ -190,7 +299,7 @@ app.get('/health', (req, res) => {
 
 // Registro público cerrado: las cuentas las crean los padres en la pestaña Familia
 app.post('/api/auth/signup', (req, res) => {
-  res.status(403).json({ error: 'El registro está cerrado. Pide tu cuenta a Papá o Mamá.' });
+  res.status(403).json({ error: 'El registro es solo con invitación.' });
 });
 
 // Login - Iniciar sesión
@@ -244,6 +353,38 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+// Registro de una familia nueva, con el enlace de invitación
+app.post('/api/auth/join', inTransaction('Join', async (req, conn) => {
+  const name = cleanName(req.body.name);
+  const familyName = cleanName(req.body.familyName).slice(0, 60);
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const codeHash = hashOf(String(req.body.code || ''));
+
+  checkName(name);
+  const [used] = await conn.query(
+    'UPDATE family_invites SET used_at = NOW() WHERE code_hash = ? AND used_at IS NULL AND expires_at > NOW()',
+    [codeHash]
+  );
+  if (used.affectedRows !== 1) {
+    throw userError('Esta invitación ya se usó o venció. Pide una nueva.');
+  }
+
+  const [family] = await conn.query('INSERT INTO families (name) VALUES (?)', [familyName || `Familia de ${name}`]);
+  const familyId = family.insertId;
+  const member = newMemberKey();
+  await conn.query(
+    'INSERT INTO family_members (family_id, member_key, name, is_parent) VALUES (?, ?, ?, 1)',
+    [familyId, member, name]
+  );
+  const userId = await createAccount(conn, {
+    familyId, member, isParent: true, email, password: String(req.body.password || '')
+  });
+  await conn.query('UPDATE family_invites SET family_id = ? WHERE code_hash = ?', [familyId, codeHash]);
+
+  const token = jwt.sign({ userId, email, role: 'padre', familyId }, SECRET_KEY, { expiresIn: '30d' });
+  return { success: true, token, userId, familyId };
+}));
+
 // ============ MIDDLEWARE DE AUTENTICACIÓN ============
 
 const verifyToken = (req, res, next) => {
@@ -266,16 +407,19 @@ const loadMember = async (req, res, next) => {
   try {
     const { userId, familyId } = req.user;
     const findMember = async () => {
-      const [rows] = await pool.query(
-        'SELECT member_key FROM member_accounts WHERE user_id = ? AND family_id = ?',
-        [userId, familyId]
-      );
-      return rows[0]?.member_key;
+      const [rows] = await pool.query(`
+        SELECT f.member_key, f.name, f.is_parent, u.email
+        FROM member_accounts m
+        JOIN family_members f ON f.family_id = m.family_id AND f.member_key = m.member_key
+        JOIN users u ON u.id = m.user_id
+        WHERE m.user_id = ? AND m.family_id = ?
+      `, [userId, familyId]);
+      return rows[0];
     };
 
     let member = await findMember();
     if (!member) {
-      // La cuenta original de la familia (anterior a las cuentas personales) es Papá
+      // La cuenta original de una familia antigua, sin cuentas personales, es Papá
       const [linked] = await pool.query(
         'SELECT COUNT(*) AS total FROM member_accounts WHERE family_id = ?',
         [familyId]
@@ -285,6 +429,10 @@ const loadMember = async (req, res, next) => {
           'INSERT IGNORE INTO member_accounts (user_id, family_id, member_key) VALUES (?, ?, ?)',
           [userId, familyId, 'papa']
         );
+        await pool.query(
+          'INSERT IGNORE INTO family_members (family_id, member_key, name, is_parent) VALUES (?, ?, ?, 1)',
+          [familyId, 'papa', 'Papá']
+        );
         member = await findMember();
       }
     }
@@ -292,8 +440,11 @@ const loadMember = async (req, res, next) => {
       return res.status(403).json({ error: 'Esta cuenta no está asociada a nadie de la familia' });
     }
 
-    req.member = member;
-    req.isParent = PARENTS.includes(member);
+    req.member = member.member_key;
+    req.memberName = member.name;
+    req.isParent = !!member.is_parent;
+    // Solo el dueño del servicio puede invitar a otras familias
+    req.isOwner = !!OWNER_EMAIL && member.email.toLowerCase() === OWNER_EMAIL;
     next();
   } catch (error) {
     console.error('Load member error:', error);
@@ -301,9 +452,11 @@ const loadMember = async (req, res, next) => {
   }
 };
 
+const OWNER_EMAIL = String(process.env.OWNER_EMAIL || '').trim().toLowerCase();
+
 const parentsOnly = (req, res, next) => {
   if (!req.isParent) {
-    return res.status(403).json({ error: 'Solo Papá o Mamá pueden hacer esto' });
+    return res.status(403).json({ error: 'Solo los adultos de la familia pueden hacer esto' });
   }
   next();
 };
@@ -314,89 +467,169 @@ const auth = [verifyToken, loadMember];
 
 // GET quién soy
 app.get('/api/me', auth, (req, res) => {
-  res.json({ member: req.member, isParent: req.isParent, email: req.user.email });
+  res.json({
+    member: req.member,
+    name: req.memberName,
+    isParent: req.isParent,
+    isOwner: req.isOwner,
+    email: req.user.email
+  });
 });
 
-// GET cuentas de la familia
-app.get('/api/family/members', auth, parentsOnly, async (req, res) => {
+// GET integrantes de la familia (los correos, solo para los adultos)
+app.get('/api/family/members', auth, async (req, res) => {
   try {
-    const [rows] = await pool.query(`
-      SELECT m.member_key AS member, u.email
+    const { familyId } = req.user;
+    const [accounts] = await pool.query(`
+      SELECT m.member_key, u.email
       FROM member_accounts m
       JOIN users u ON u.id = m.user_id
       WHERE m.family_id = ?
-    `, [req.user.familyId]);
-    res.json(rows);
+    `, [familyId]);
+    const emails = new Map(accounts.map(a => [a.member_key, a.email]));
+
+    res.json((await listMembers(familyId)).map(m => ({
+      member: m.member_key,
+      name: m.name,
+      isParent: !!m.is_parent,
+      ...(req.isParent ? { email: emails.get(m.member_key) || null } : {})
+    })));
   } catch (error) {
     console.error('Get members error:', error);
-    res.status(400).json({ error: error.message });
+    res.status(500).json({ error: 'No se pudo cargar la familia' });
   }
 });
 
-// PUT crear la cuenta de una persona, o cambiar su correo y contraseña
-app.put('/api/family/members/:member', auth, parentsOnly, async (req, res) => {
+// Bloquea la familia mientras se edita, para que dos cambios a la vez no se crucen
+const lockFamily = (conn, familyId) =>
+  conn.query('SELECT id FROM families WHERE id = ? FOR UPDATE', [familyId]);
+
+// POST agregar una persona. La cuenta (correo y contraseña) es opcional.
+app.post('/api/family/members', auth, parentsOnly, inTransaction('Add member', async (req, conn) => {
   const { familyId } = req.user;
-  const member = toMember(req.params.member);
+  const name = cleanName(req.body.name);
+  const isParent = req.body.isParent === true;
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
 
-  if (!MEMBERS.includes(member)) {
-    return res.status(400).json({ error: 'Persona inválida' });
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return res.status(400).json({ error: 'Escribe un correo válido' });
-  }
-  if (password.length < 8) {
-    return res.status(400).json({ error: 'La contraseña debe tener al menos 8 caracteres' });
+  checkName(name);
+  await lockFamily(conn, familyId);
+  const members = await listMembers(familyId, conn);
+  if (members.length >= MAX_MEMBERS) throw userError(`Una familia puede tener hasta ${MAX_MEMBERS} personas`);
+  if (members.some(m => sameName(m.name, name))) throw userError(`Ya hay alguien que se llama ${name}`);
+
+  const member = newMemberKey();
+  await conn.query(
+    'INSERT INTO family_members (family_id, member_key, name, is_parent) VALUES (?, ?, ?, ?)',
+    [familyId, member, name, isParent ? 1 : 0]
+  );
+  if (email || password) await createAccount(conn, { familyId, member, isParent, email, password });
+  return { success: true, member, name, email: email || null };
+}));
+
+// PUT cambiar el nombre, el correo o la contraseña de una persona, o crearle su cuenta
+app.put('/api/family/members/:member', auth, parentsOnly, inTransaction('Save member', async (req, conn) => {
+  const { familyId } = req.user;
+  const key = toMember(req.params.member);
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
+
+  await lockFamily(conn, familyId);
+  const members = await listMembers(familyId, conn);
+  const person = members.find(m => m.member_key === key);
+  if (!person) throw userError('Esa persona ya no está en la familia', 404);
+
+  const [accounts] = await conn.query(
+    'SELECT user_id FROM member_accounts WHERE family_id = ? AND member_key = ?',
+    [familyId, key]
+  );
+  const accountId = accounts[0]?.user_id;
+  if (accountId && person.is_parent && key !== req.member) {
+    throw userError('Cada adulto cambia solo su propia cuenta', 403);
   }
 
-  let conn;
-  try {
-    const hashedPassword = await bcrypt.hash(password, 10);
-    conn = await pool.getConnection();
-    await conn.beginTransaction();
+  const name = req.body.name === undefined ? person.name : cleanName(req.body.name);
+  checkName(name);
+  if (members.some(m => m.member_key !== key && sameName(m.name, name))) {
+    throw userError(`Ya hay alguien que se llama ${name}`);
+  }
+  await conn.query(
+    'UPDATE family_members SET name = ? WHERE family_id = ? AND member_key = ?',
+    [name, familyId, key]
+  );
 
-    const [current] = await conn.query(
-      'SELECT user_id FROM member_accounts WHERE family_id = ? AND member_key = ?',
-      [familyId, member]
+  if (!accountId) {
+    if (email || password) {
+      await createAccount(conn, { familyId, member: key, isParent: !!person.is_parent, email, password });
+    }
+  } else {
+    if (email) {
+      await checkEmail(conn, email, accountId);
+      await conn.query('UPDATE users SET email = ? WHERE id = ? AND family_id = ?', [email, accountId, familyId]);
+    }
+    if (password) {
+      checkPassword(password);
+      await conn.query(
+        'UPDATE users SET password_hash = ? WHERE id = ? AND family_id = ?',
+        [await bcrypt.hash(password, 10), accountId, familyId]
+      );
+    }
+  }
+  return { success: true, member: key, name, email: email || null };
+}));
+
+// DELETE quitar a una persona, con sus tareas, puntos y cuenta
+app.delete('/api/family/members/:member', auth, parentsOnly, inTransaction('Delete member', async (req, conn) => {
+  const { familyId } = req.user;
+  const key = toMember(req.params.member);
+  if (key === req.member) throw userError('No puedes quitarte a ti mismo de la familia');
+
+  await lockFamily(conn, familyId);
+  const person = (await listMembers(familyId, conn)).find(m => m.member_key === key);
+  if (!person) throw userError('Esa persona ya no está en la familia', 404);
+  const [accounts] = await conn.query(
+    'SELECT user_id FROM member_accounts WHERE family_id = ? AND member_key = ?',
+    [familyId, key]
+  );
+  const accountId = accounts[0]?.user_id;
+  if (accountId && person.is_parent) throw userError('No puedes quitar a otro adulto que ya tiene cuenta', 403);
+
+  const [tasks] = await conn.query(
+    'SELECT id FROM tasks WHERE family_id = ? AND LOWER(assigned_to) = ?',
+    [familyId, key]
+  );
+  if (tasks.length > 0) {
+    const ids = tasks.map(t => t.id);
+    await conn.query('DELETE FROM task_states WHERE task_id IN (?)', [ids]);
+    await conn.query('DELETE FROM task_due_dates WHERE task_id IN (?)', [ids]);
+    await conn.query('DELETE FROM tasks WHERE id IN (?)', [ids]);
+  }
+  if (accountId) {
+    await conn.query('DELETE FROM push_subscriptions WHERE user_id = ?', [accountId]);
+    await conn.query('DELETE FROM member_accounts WHERE user_id = ?', [accountId]);
+    // La fila queda sin datos personales: eventos y gastos de la familia pueden apuntar a ella
+    await conn.query(
+      'UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND family_id = ?',
+      [`eliminado-${accountId}@invalid`, '-', accountId, familyId]
     );
-    const existingId = current[0]?.user_id;
+  }
+  await conn.query('DELETE FROM family_members WHERE family_id = ? AND member_key = ?', [familyId, key]);
+  return { success: true };
+}));
 
-    if (existingId && PARENTS.includes(member) && member !== req.member) {
-      await conn.rollback();
-      return res.status(403).json({ error: 'Cada padre cambia solo su propia cuenta' });
-    }
-
-    const [sameEmail] = await conn.query('SELECT id FROM users WHERE email = ?', [email]);
-    if (sameEmail.some(u => String(u.id) !== String(existingId))) {
-      await conn.rollback();
-      return res.status(400).json({ error: 'Ese correo ya tiene una cuenta. Usa otro.' });
-    }
-
-    if (existingId) {
-      await conn.query(
-        'UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND family_id = ?',
-        [email, hashedPassword, existingId, familyId]
-      );
-    } else {
-      const [created] = await conn.query(
-        'INSERT INTO users (email, password_hash, role, family_id) VALUES (?, ?, ?, ?)',
-        [email, hashedPassword, PARENTS.includes(member) ? 'padre' : 'miembro', familyId]
-      );
-      await conn.query(
-        'INSERT INTO member_accounts (user_id, family_id, member_key) VALUES (?, ?, ?)',
-        [created.insertId, familyId, member]
-      );
-    }
-
-    await conn.commit();
-    res.json({ success: true, member, email });
+// POST crear una invitación para otra familia: sirve una vez y dura 14 días
+app.post('/api/invites', auth, async (req, res) => {
+  if (!req.isOwner) return res.status(403).json({ error: 'No tienes permiso para invitar familias' });
+  try {
+    const code = crypto.randomBytes(18).toString('base64url');
+    await pool.query(
+      'INSERT INTO family_invites (code_hash, expires_at) VALUES (?, NOW() + INTERVAL 14 DAY)',
+      [hashOf(code)]
+    );
+    res.json({ success: true, link: `${APP_URL}/?invitacion=${code}` });
   } catch (error) {
-    if (conn) await conn.rollback().catch(() => {});
-    console.error('Save member error:', error);
-    res.status(400).json({ error: error.message });
-  } finally {
-    if (conn) conn.release();
+    console.error('Invite error:', error);
+    res.status(500).json({ error: 'No se pudo crear la invitación' });
   }
 });
 
@@ -551,7 +784,8 @@ app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
       : [];
     const assigned_to = toMember(req.body.assigned_to);
     
-    if (!title || !MEMBERS.includes(assigned_to)) {
+    const members = await listMembers(familyId);
+    if (!title || !members.some(m => m.member_key === assigned_to)) {
       return res.status(400).json({ error: 'Título y usuario asignado requeridos' });
     }
     if (!['once', 'daily', 'weekly'].includes(recurrence)) {
@@ -862,14 +1096,15 @@ app.get('/api/points', auth, async (req, res) => {
              OR ts.date = (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
     `, [req.user.familyId]);
 
-    const totals = Object.fromEntries(MEMBERS.map(m => [m, 0]));
+    const members = (await listMembers(req.user.familyId)).map(m => m.member_key);
+    const totals = Object.fromEntries(members.map(m => [m, 0]));
     for (const row of rows) {
       const member = toMember(row.assigned_to);
       if (member in totals) totals[member] += pointsFor(row.difficulty);
     }
 
     res.json(
-      MEMBERS
+      members
         .map(m => ({ user_role: m, total_points: totals[m] }))
         .sort((a, b) => b.total_points - a.total_points)
     );
