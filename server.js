@@ -267,7 +267,7 @@ const initDatabase = async () => {
 
 // ============ AVISOS AL CELULAR ============
 
-const APP_URL = process.env.APP_URL || 'https://familyhub-frontend-black.vercel.app';
+const APP_URL = process.env.APP_URL || 'https://misioncasa.cl';
 let pushPublicKey = null;
 
 // Solo se envían avisos a los servicios oficiales de los navegadores
@@ -353,7 +353,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.7.0'
+    version: '2.7.1'
   });
 });
 
