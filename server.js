@@ -353,7 +353,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.7.1'
+    version: '2.7.2'
   });
 });
 
@@ -1278,7 +1278,7 @@ app.post('/api/rewards', auth, parentsOnly, inTransaction('Add reward', async (r
   const cost = Number(req.body.cost);
   if (!name || name.length > 40) throw userError('Escribe un premio de hasta 40 letras');
   if (!Number.isInteger(cost) || cost < 1 || cost > 100000) {
-    throw userError('El precio debe ser un número entero de puntos, desde 1');
+    throw userError('La puntuación debe ser un número entero, desde 1');
   }
   await lockFamily(conn, familyId);
   const [existing] = await conn.query('SELECT name FROM rewards WHERE family_id = ?', [familyId]);
