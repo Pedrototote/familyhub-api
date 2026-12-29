@@ -255,6 +255,12 @@ const initDatabase = async () => {
       private_key VARCHAR(255) NOT NULL
     )
   `);
+  // Días en que ya se envió el recordatorio diario, para no repetirlo
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS reminder_days (
+      day DATE NOT NULL PRIMARY KEY
+    )
+  `);
   const created = webpush.generateVAPIDKeys();
   await pool.query(
     'INSERT IGNORE INTO push_keys (id, public_key, private_key) VALUES (1, ?, ?)',
@@ -290,13 +296,13 @@ const isPushEndpoint = (value) => {
 const hashOf = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 // Envía un aviso a los equipos indicados y olvida los que ya no existen
-const sendPush = async (subscriptions, message) => {
+const sendPush = async (subscriptions, message, hours = 24) => {
   await Promise.all(subscriptions.map(async (sub) => {
     try {
       await webpush.sendNotification(
         { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
         JSON.stringify(message),
-        { TTL: 24 * 60 * 60, urgency: 'high', timeout: 10000 }
+        { TTL: hours * 60 * 60, urgency: 'high', timeout: 10000 }
       );
     } catch (error) {
       if (error.statusCode === 404 || error.statusCode === 410) {
@@ -310,7 +316,7 @@ const sendPush = async (subscriptions, message) => {
 };
 
 // Avisa a personas de una familia. Si falla, solo queda registrado.
-const notifyMembers = async (familyId, memberKeys, message) => {
+const notifyMembers = async (familyId, memberKeys, message, hours) => {
   if (memberKeys.length === 0) return;
   try {
     const [subscriptions] = await pool.query(`
@@ -319,7 +325,7 @@ const notifyMembers = async (familyId, memberKeys, message) => {
       JOIN member_accounts m ON m.user_id = p.user_id
       WHERE m.family_id = ? AND m.member_key IN (?)
     `, [familyId, memberKeys]);
-    await sendPush(subscriptions, message);
+    await sendPush(subscriptions, message, hours);
   } catch (error) {
     console.error('Notify error:', error.message);
   }
@@ -353,7 +359,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.7.2'
+    version: '2.8.0'
   });
 });
 
@@ -733,7 +739,7 @@ app.post('/api/push/subscribe', auth, async (req, res) => {
     if (req.body.welcome) {
       sendPush([{ endpoint, p256dh, auth: authKey }], {
         title: 'Avisos activados',
-        body: 'Aquí te avisaremos cuando te asignen una tarea.'
+        body: 'Aquí te avisaremos de tus tareas.'
       });
     }
   } catch (error) {
@@ -796,51 +802,130 @@ const nextDateOf = (task, today) => {
   return date;
 };
 
-// GET tareas de hoy y próximas (is_today las distingue)
+// Tareas de hoy y próximas de una familia (is_today las distingue)
+const listTasks = async (familyId, today) => {
+  const [tasks] = await pool.query(`
+    SELECT t.*,
+           COALESCE(ts.status, 'pending') AS status,
+           ts.started_at,
+           ts.completed_at,
+           DATE_FORMAT(ts.date, '%Y-%m-%d') AS state_date,
+           DATE_FORMAT(dd.due_date, '%Y-%m-%d') AS due_date,
+           dp.day_part
+    FROM tasks t
+    LEFT JOIN task_due_dates dd ON dd.task_id = t.id
+    LEFT JOIN task_day_parts dp ON dp.task_id = t.id
+    LEFT JOIN task_states ts ON ts.task_id = t.id
+      AND ts.date = IF(t.recurrence IN ('daily', 'weekly'), ?,
+                       (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
+    WHERE t.family_id = ?
+    ORDER BY t.assigned_to, t.title
+  `, [today, familyId]);
+
+  // Las tareas únicas completadas se ven solo el día en que se completaron
+  return tasks
+    .filter(t => isRecurring(t) || t.status !== 'completed' || t.state_date >= today)
+    .map(t => {
+      const nextDate = nextDateOf(t, today);
+      const doneEarly = !isRecurring(t) && t.status === 'completed';
+      return {
+        ...t,
+        custom_days: weekDaysOf(t),
+        next_date: nextDate,
+        is_today: nextDate <= today || doneEarly,
+        is_overdue: nextDate < today && t.status !== 'completed'
+      };
+    });
+};
+
 app.get('/api/tasks/today', auth, async (req, res) => {
   try {
-    const { familyId } = req.user;
-    const today = todayInChile();
-
-    const [tasks] = await pool.query(`
-      SELECT t.*,
-             COALESCE(ts.status, 'pending') AS status,
-             ts.started_at,
-             ts.completed_at,
-             DATE_FORMAT(ts.date, '%Y-%m-%d') AS state_date,
-             DATE_FORMAT(dd.due_date, '%Y-%m-%d') AS due_date,
-             dp.day_part
-      FROM tasks t
-      LEFT JOIN task_due_dates dd ON dd.task_id = t.id
-      LEFT JOIN task_day_parts dp ON dp.task_id = t.id
-      LEFT JOIN task_states ts ON ts.task_id = t.id
-        AND ts.date = IF(t.recurrence IN ('daily', 'weekly'), ?,
-                         (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
-      WHERE t.family_id = ?
-      ORDER BY t.assigned_to, t.title
-    `, [today, familyId]);
-
-    // Las tareas únicas completadas se ven solo el día en que se completaron
-    res.json(
-      tasks
-        .filter(t => isRecurring(t) || t.status !== 'completed' || t.state_date >= today)
-        .map(t => {
-          const nextDate = nextDateOf(t, today);
-          const doneEarly = !isRecurring(t) && t.status === 'completed';
-          return {
-            ...t,
-            custom_days: weekDaysOf(t),
-            next_date: nextDate,
-            is_today: nextDate <= today || doneEarly,
-            is_overdue: nextDate < today && t.status !== 'completed'
-          };
-        })
-    );
+    res.json(await listTasks(req.user.familyId, todayInChile()));
   } catch (error) {
     console.error('Get tasks error:', error);
     res.status(400).json({ error: error.message });
   }
 });
+
+// ============ RECORDATORIO DIARIO ============
+
+// Un solo aviso al día por persona, con lo de hoy y lo que viene.
+// Si el servidor estaba dormido a las 8, lo envía al despertar, hasta las 20.
+const REMINDER_FROM = 8;
+const REMINDER_UNTIL = 20;
+const REMINDER_DAYS_AHEAD = 7;
+
+const hourInChile = () => Number(new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Santiago', hour: '2-digit', hourCycle: 'h23'
+}).format(new Date()));
+
+// "Hacer la cama, Barrer y 2 más"
+const joinTitles = (tasks) => {
+  const titles = tasks.map(t => t.title);
+  if (titles.length > 3) return `${titles.slice(0, 2).join(', ')} y ${titles.length - 2} más`;
+  return titles.length < 2
+    ? titles.join('')
+    : `${titles.slice(0, -1).join(', ')} y ${titles[titles.length - 1]}`;
+};
+
+// null si la persona no tiene nada que recordar
+const buildReminder = (tasks, today) => {
+  const pending = tasks.filter(t => t.status !== 'completed');
+  const now = pending.filter(t => t.next_date <= today);
+  // Las semanales se anuncian el día antes; las de una vez, cada día de la última semana.
+  // Las diarias no se anuncian: ya aparecen en lo de hoy.
+  const next = pending
+    .filter(t => t.next_date > today &&
+      t.next_date <= addDays(today, isRecurring(t) ? 1 : REMINDER_DAYS_AHEAD))
+    .sort((a, b) => a.next_date.localeCompare(b.next_date));
+  if (now.length === 0 && next.length === 0) return null;
+
+  const lines = [];
+  if (now.length > 0) lines.push(`Hoy: ${joinTitles(now)}`);
+  const dates = [...new Set(next.map(t => t.next_date))];
+  for (const date of dates.slice(0, 2)) {
+    const label = date === addDays(today, 1)
+      ? 'Mañana'
+      : `El ${DAY_NAMES[new Date(`${date}T00:00:00Z`).getUTCDay()]}`;
+    lines.push(`${label}: ${joinTitles(next.filter(t => t.next_date === date))}`);
+  }
+  const later = next.filter(t => dates.indexOf(t.next_date) >= 2).length;
+  if (later > 0) lines.push(`Y ${later} más en los próximos días`);
+  return { title: now.length > 0 ? 'Tus tareas de hoy' : 'Se viene una tarea', body: lines.join('\n') };
+};
+
+let lastReminderDay = null;
+const sendDailyReminders = async () => {
+  const today = todayInChile();
+  const hour = hourInChile();
+  if (lastReminderDay === today || hour < REMINDER_FROM || hour >= REMINDER_UNTIL) return;
+  try {
+    // Solo quien logra anotar el día envía: así no se repite aunque el servidor se reinicie
+    const [claim] = await pool.query('INSERT IGNORE INTO reminder_days (day) VALUES (?)', [today]);
+    lastReminderDay = today;
+    if (claim.affectedRows === 0) return;
+
+    const [people] = await pool.query(`
+      SELECT DISTINCT m.family_id, m.member_key
+      FROM push_subscriptions p
+      JOIN member_accounts m ON m.user_id = p.user_id
+    `);
+    for (const familyId of new Set(people.map(p => p.family_id))) {
+      try {
+        const tasks = await listTasks(familyId, today);
+        for (const { member_key } of people.filter(p => p.family_id === familyId)) {
+          const reminder = buildReminder(tasks.filter(t => toMember(t.assigned_to) === member_key), today);
+          // Vence a las 12 horas, para que no llegue "hoy" al día siguiente
+          if (reminder) await notifyMembers(familyId, [member_key], reminder, 12);
+        }
+      } catch (error) {
+        console.error('Family reminder error:', error.message);
+      }
+    }
+  } catch (error) {
+    console.error('Reminder error:', error.message);
+  }
+};
 
 // GET tareas escritas por la familia
 app.get('/api/task-names', auth, parentsOnly, async (req, res) => {
@@ -1349,6 +1434,8 @@ initDatabase()
   .then(() => {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`🚀 FamilyHub API corriendo en puerto ${PORT}`);
+      sendDailyReminders();
+      setInterval(sendDailyReminders, 5 * 60 * 1000);
     });
   })
   .catch((error) => {
