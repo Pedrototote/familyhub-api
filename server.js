@@ -229,6 +229,13 @@ const initDatabase = async () => {
       due_date DATE NOT NULL
     )
   `);
+  // Guarda en qué momento del día se hace una tarea
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS task_day_parts (
+      task_id BIGINT NOT NULL PRIMARY KEY,
+      day_part VARCHAR(10) NOT NULL
+    )
+  `);
   // Celulares y computadores donde cada persona activó los avisos
   await pool.query(`
     CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -318,6 +325,9 @@ const notifyMembers = async (familyId, memberKeys, message) => {
   }
 };
 
+// Momentos del día en que se puede hacer una tarea. 'any' = cuando quieras
+const DAY_PARTS = ['morning', 'afternoon', 'evening', 'any'];
+
 const DAY_NAMES = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 
 // "para hoy", "para el jueves 31 de diciembre", "cada jueves y sábado"
@@ -343,7 +353,7 @@ app.get('/', (req, res) => {
   res.json({ 
     message: '✅ FamilyHub API está funcionando',
     timestamp: new Date().toISOString(),
-    version: '2.6.0'
+    version: '2.7.0'
   });
 });
 
@@ -658,6 +668,7 @@ app.delete('/api/family/members/:member', auth, parentsOnly, inTransaction('Dele
     const ids = tasks.map(t => t.id);
     await conn.query('DELETE FROM task_states WHERE task_id IN (?)', [ids]);
     await conn.query('DELETE FROM task_due_dates WHERE task_id IN (?)', [ids]);
+    await conn.query('DELETE FROM task_day_parts WHERE task_id IN (?)', [ids]);
     await conn.query('DELETE FROM tasks WHERE id IN (?)', [ids]);
   }
   if (accountId) {
@@ -797,9 +808,11 @@ app.get('/api/tasks/today', auth, async (req, res) => {
              ts.started_at,
              ts.completed_at,
              DATE_FORMAT(ts.date, '%Y-%m-%d') AS state_date,
-             DATE_FORMAT(dd.due_date, '%Y-%m-%d') AS due_date
+             DATE_FORMAT(dd.due_date, '%Y-%m-%d') AS due_date,
+             dp.day_part
       FROM tasks t
       LEFT JOIN task_due_dates dd ON dd.task_id = t.id
+      LEFT JOIN task_day_parts dp ON dp.task_id = t.id
       LEFT JOIN task_states ts ON ts.task_id = t.id
         AND ts.date = IF(t.recurrence IN ('daily', 'weekly'), ?,
                          (SELECT MAX(x.date) FROM task_states x WHERE x.task_id = t.id))
@@ -864,6 +877,7 @@ app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
       ? [...new Set(req.body.customDays)].sort()
       : [];
     const assigned_to = toMember(req.body.assigned_to);
+    const dayPart = req.body.dayPart || null;
     
     const members = await listMembers(familyId);
     if (!title || !members.some(m => m.member_key === assigned_to)) {
@@ -875,6 +889,9 @@ app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
     if (recurrence === 'weekly' &&
         (customDays.length === 0 || customDays.some(d => !Number.isInteger(d) || d < 0 || d > 6))) {
       return res.status(400).json({ error: 'Elige al menos un día de la semana' });
+    }
+    if (dayPart && !DAY_PARTS.includes(dayPart)) {
+      return res.status(400).json({ error: 'Momento del día inválido' });
     }
     if (dueDate && !isValidDate(dueDate)) {
       return res.status(400).json({ error: 'Fecha inválida' });
@@ -903,6 +920,12 @@ app.post('/api/tasks', auth, parentsOnly, async (req, res) => {
       await conn.query(
         'INSERT INTO task_due_dates (task_id, due_date) VALUES (?, ?)',
         [result.insertId, dueDate]
+      );
+    }
+    if (dayPart) {
+      await conn.query(
+        'INSERT INTO task_day_parts (task_id, day_part) VALUES (?, ?)',
+        [result.insertId, dayPart]
       );
     }
     await conn.commit();
@@ -1030,6 +1053,7 @@ app.delete('/api/tasks/:taskId', auth, parentsOnly, inTransaction('Delete task',
   }
   await conn.query('DELETE FROM task_states WHERE task_id = ?', [taskId]);
   await conn.query('DELETE FROM task_due_dates WHERE task_id = ?', [taskId]);
+  await conn.query('DELETE FROM task_day_parts WHERE task_id = ?', [taskId]);
   await conn.query('DELETE FROM tasks WHERE id = ?', [taskId]);
   return { success: true, message: 'Tarea eliminada' };
 }));
