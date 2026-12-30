@@ -98,8 +98,9 @@ const createAccount = async (conn, { familyId, member, isParent, email, password
   return created.insertId;
 };
 
-// Hace todos los cambios o ninguno, y responde el error si algo falla
-const inTransaction = (label, work) => async (req, res) => {
+// Hace todos los cambios o ninguno, y responde el error si algo falla.
+// afterCommit (opcional) corre solo si todo quedó guardado.
+const inTransaction = (label, work, afterCommit) => async (req, res) => {
   let conn;
   try {
     conn = await pool.getConnection();
@@ -107,6 +108,7 @@ const inTransaction = (label, work) => async (req, res) => {
     const result = await work(req, conn);
     await conn.commit();
     res.json(result);
+    if (afterCommit) afterCommit(req);
   } catch (error) {
     if (conn) await conn.rollback().catch(() => {});
     if (!error.status) console.error(`${label} error:`, error);
@@ -331,6 +333,22 @@ const notifyMembers = async (familyId, memberKeys, message, hours) => {
   }
 };
 
+// Avisa al dueño del servicio, en los equipos donde activó los avisos
+const notifyOwner = async (message) => {
+  if (!OWNER_EMAIL) return;
+  try {
+    const [subscriptions] = await pool.query(`
+      SELECT p.endpoint, p.p256dh, p.auth
+      FROM push_subscriptions p
+      JOIN users u ON u.id = p.user_id
+      WHERE LOWER(u.email) = ?
+    `, [OWNER_EMAIL]);
+    await sendPush(subscriptions, message, 72);
+  } catch (error) {
+    console.error('Notify owner error:', error.message);
+  }
+};
+
 // Momentos del día en que se puede hacer una tarea. 'any' = cuando quieras
 const DAY_PARTS = ['morning', 'afternoon', 'evening', 'any'];
 
@@ -441,7 +459,8 @@ app.post('/api/auth/join', inTransaction('Join', async (req, conn) => {
     throw userError('Esta invitación ya se usó o venció. Pide una nueva.');
   }
 
-  const [family] = await conn.query('INSERT INTO families (name) VALUES (?)', [familyName || `Familia de ${name}`]);
+  req.newFamilyName = familyName || `Familia de ${name}`;
+  const [family] = await conn.query('INSERT INTO families (name) VALUES (?)', [req.newFamilyName]);
   const familyId = family.insertId;
   const member = newMemberKey();
   await conn.query(
@@ -455,7 +474,10 @@ app.post('/api/auth/join', inTransaction('Join', async (req, conn) => {
 
   const token = jwt.sign({ userId, email, role: 'padre', familyId }, SECRET_KEY, { expiresIn: '30d' });
   return { success: true, token, userId, familyId };
-}));
+}, (req) => notifyOwner({
+  title: 'Nueva familia en Misión Casa',
+  body: `Acaba de entrar: ${req.newFamilyName}`
+})));
 
 // ============ MIDDLEWARE DE AUTENTICACIÓN ============
 
@@ -705,6 +727,26 @@ app.post('/api/invites', auth, async (req, res) => {
   } catch (error) {
     console.error('Invite error:', error);
     res.status(500).json({ error: 'No se pudo crear la invitación' });
+  }
+});
+
+// GET familias que entraron con una invitación, la más reciente primero
+app.get('/api/families', auth, async (req, res) => {
+  if (!req.isOwner) return res.status(403).json({ error: 'No tienes permiso para ver las familias' });
+  try {
+    const [families] = await pool.query(`
+      SELECT f.id, f.name, UNIX_TIMESTAMP(i.used_at) AS joined
+      FROM family_invites i
+      JOIN families f ON f.id = i.family_id
+      WHERE i.used_at IS NOT NULL
+      ORDER BY i.used_at DESC, f.id DESC
+    `);
+    res.json(families.map(f => ({
+      id: f.id, name: f.name, joinedAt: new Date(Number(f.joined) * 1000).toISOString()
+    })));
+  } catch (error) {
+    console.error('Get families error:', error);
+    res.status(500).json({ error: 'No se pudieron cargar las familias' });
   }
 });
 
